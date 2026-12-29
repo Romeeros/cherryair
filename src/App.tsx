@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { BarChart3, ChevronDown, ChevronUp, Circle, Cpu, FileText, MemoryStick, Music2, RectangleHorizontal, Sparkles } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { flushSync } from "react-dom";
 import logo from "../logo.png";
 import { Chat, useChat } from "./Chat";
@@ -138,6 +139,13 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
     return resize(expanded ? collapsedMode : "expanded", "manual");
   }
 
+  function startDrag(event: PointerEvent<HTMLSpanElement>) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void getCurrentWindow().startDragging();
+  }
+
   async function select(next: Tab) {
     if (next === tab || changing.current) return;
     setError("");
@@ -178,7 +186,11 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
           aria-label={expanded ? "Ringkas CherryAir" : "Buka CherryAir"}
           aria-description={mode === "logo" ? undefined : metrics.cpu === null ? "Sedang mengukur CPU dan RAM" : `CPU ${percent(metrics.cpu)}, RAM ${percent(ramPercent(metrics))}`}
           onClick={() => void toggle()}>
-          <span className="brand"><img className="brand-icon" src={logo} width={38} height={38} alt="" draggable={false} />{mode !== "logo" && <span>CherryAir</span>}</span>
+          <span className="brand drag-region" onPointerDown={startDrag}
+            onClick={(event) => event.stopPropagation()}>
+            <img className="brand-icon" src={logo} width={38} height={38} alt="" draggable={false} />
+            {mode !== "logo" && <span>CherryAir</span>}
+          </span>
           {mode !== "logo" && <>
             <span className="capsule-metrics">
               <span className="mini-metric cpu"><Cpu size={13} /><span>CPU</span><strong>{percent(metrics.cpu)}</strong></span>
