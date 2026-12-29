@@ -83,7 +83,8 @@ small, .small { font-size: 12px; }
 .capsule:focus-visible { outline-offset: -4px; border-radius: inherit; }
 .brand, .mini-metric, .capsule-metrics { display: inline-flex; align-items: center; }
 .brand { min-width: 0; gap: 7px; font-size: 13px; font-weight: 675; white-space: nowrap; }
-.brand.drag-region { cursor: grab; touch-action: none; }
+.logo .brand.drag-region { cursor: grab; touch-action: none; }
+.brand.drag-region { cursor: grab; touch-action: none; user-select: none; }
 .brand.drag-region:active { cursor: grabbing; }
 .brand-icon {
   display: block;

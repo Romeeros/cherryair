@@ -37,6 +37,8 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
   const toggleButton = useRef<HTMLButtonElement>(null);
   const measured = useRef(false);
   const changing = useRef(false);
+  const dragStart = useRef<{ x: number; y: number } | null>(null);
+  const dragged = useRef(false);
   const notes = useNotes();
   const chat = useChat();
 
@@ -141,9 +143,22 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
 
   function startDrag(event: PointerEvent<HTMLSpanElement>) {
     if (event.button !== 0) return;
+    dragStart.current = { x: event.clientX, y: event.clientY };
+    dragged.current = false;
+  }
+
+  function moveDrag(event: PointerEvent<HTMLSpanElement>) {
+    const start = dragStart.current;
+    if (!start || dragged.current) return;
+    if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) return;
+    dragged.current = true;
+    dragStart.current = null;
     event.preventDefault();
-    event.stopPropagation();
     void getCurrentWindow().startDragging();
+  }
+
+  function endDrag() {
+    dragStart.current = null;
   }
 
   async function select(next: Tab) {
@@ -186,8 +201,16 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
           aria-label={expanded ? "Ringkas CherryAir" : "Buka CherryAir"}
           aria-description={mode === "logo" ? undefined : metrics.cpu === null ? "Sedang mengukur CPU dan RAM" : `CPU ${percent(metrics.cpu)}, RAM ${percent(ramPercent(metrics))}`}
           onClick={() => void toggle()}>
-          <span className="brand drag-region" onPointerDown={startDrag}
-            onClick={(event) => event.stopPropagation()}>
+          <span className="brand drag-region"
+            onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+            onClick={(event) => {
+              if (dragged.current) {
+                event.preventDefault();
+                event.stopPropagation();
+                dragged.current = false;
+              }
+            }}>
             <img className="brand-icon" src={logo} width={38} height={38} alt="" draggable={false} />
             {mode !== "logo" && <span>CherryAir</span>}
           </span>
