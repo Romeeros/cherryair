@@ -2,18 +2,30 @@
 
 CherryAir adalah overlay transparan Windows di bagian atas monitor utama. Kapsul menampilkan CPU dan RAM setiap detik. Klik kapsul atau logo untuk membuka tab Performa, Chat AI, Catatan, dan Musik. Klik jendela lain atau tekan **Esc** untuk meringkas panel. Saat panel terbuka, tombol bulat di kanan atas mengaktifkan mode **logo saja**. Saat mode logo aktif, tombol itu berubah menjadi ikon kapsul untuk mengembalikan mode CPU/RAM. Pilihan mode tersimpan setelah aplikasi ditutup. Menu tray menyediakan aksi **Tampilkan**, **Sembunyikan**, dan **Keluar**.
 
-## Prasyarat
+## Setup di Windows
 
-- Windows 10 atau 11 dengan Microsoft Edge WebView2 Runtime.
-- Node.js 22.12+ atau 24 beserta npm.
-- Rust dengan target MSVC, Visual Studio Build Tools dengan workload **Desktop development with C++**, dan Windows SDK. [Prasyarat Tauri untuk Windows](https://v2.tauri.app/start/prerequisites/)
+### 1. Pasang prasyarat
 
-## Jalankan dari source
+- **Windows 10 atau 11** dengan Microsoft Edge WebView2 Runtime. Jika belum terpasang, pilih **Evergreen Bootstrapper**. [Unduh WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section)
+- **Git for Windows** untuk clone repo. [Unduh Git](https://git-scm.com/downloads/win)
+- **Node.js 24 LTS** beserta npm. Node.js seri 22 mulai versi 22.12 juga bisa dipakai. [Unduh Node.js](https://nodejs.org/en/download) · [Persyaratan Vite 7](https://v7.vite.dev/guide/)
+- **Visual Studio Build Tools** dengan pilihan **Desktop development with C++** dan **Windows SDK**. [Prasyarat Tauri untuk Windows](https://v2.tauri.app/start/prerequisites/#microsoft-c-build-tools)
+- **Rust stable** melalui Rustup. Gunakan toolchain **MSVC** saat instalasi. Jika Rust sudah terpasang dengan toolchain lain, jalankan `rustup default stable-msvc`. [Pasang Rust](https://www.rust-lang.org/tools/install)
+
+### 2. Clone dan jalankan
+
+Buka PowerShell baru setelah instalasi, lalu jalankan dari folder tempat kamu ingin menyimpan proyek.
 
 ```powershell
-npm ci
-npm run tauri dev
+git clone https://github.com/Romeeros/cherryair.git
+cd cherryair
+npm.cmd ci
+npm.cmd run tauri dev
 ```
+
+`npm.cmd ci` membuat `node_modules` berdasarkan `package-lock.json`. Build pertama akan mengunduh dependensi Rust dan bisa memakan beberapa menit. Setelah selesai, kapsul CherryAir muncul di bagian atas layar.
+
+Untuk menjalankan lagi, buka PowerShell di folder `cherryair` dan jalankan `npm.cmd run tauri dev`. Performa, Catatan, dan Musik langsung bisa dipakai. Untuk memakai Chat AI, atur penyedianya di bagian berikut.
 
 ## Chat AI dan suara
 
@@ -41,9 +53,9 @@ Klik **Tambah lirik lokal** untuk menempel teks yang kamu punya. Teks bertanda w
 ## Build dan installer
 
 ```powershell
-npm run build
+npm.cmd run build
 cargo test --manifest-path src-tauri/Cargo.toml
-npm run tauri build
+npm.cmd run tauri build
 ```
 
-Installer NSIS dibuat di `src-tauri\target\release\bundle\nsis\`. Untuk membuat executable saja, gunakan `npm run tauri build -- --no-bundle`.
+Installer NSIS dibuat di `src-tauri\target\release\bundle\nsis\`. Untuk membuat executable saja, gunakan `npm.cmd run tauri build -- --no-bundle`.
