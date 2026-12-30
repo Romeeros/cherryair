@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { BarChart3, ChevronDown, ChevronUp, Circle, Cpu, FileText, MemoryStick, Music2, RectangleHorizontal, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { flushSync } from "react-dom";
@@ -7,7 +6,7 @@ import logo from "../logo.png";
 import { Chat, useChat } from "./Chat";
 import { Music } from "./Music";
 import { Notes, useNotes } from "./Notes";
-import { type OverlaySize, paintOverlayBeforeResize, waitForOverlaySize } from "./overlayLayout";
+import { type OverlayView, paintOverlayBeforeResize, waitForOverlaySize } from "./overlayLayout";
 import { type Metrics, type MetricSummary, initialMetrics, ramPercent, Performance } from "./Performance";
 import { messageFor, percent, useNativeEvent } from "./shared";
 
@@ -30,6 +29,7 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
   const [tab, setTab] = useState<Tab>("performance");
   const [visible, setVisible] = useState(false);
   const [sizing, setSizing] = useState(true);
+  const [opensUp, setOpensUp] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [metrics, setMetrics] = useState(initialMetrics);
   const [metricsError, setMetricsError] = useState("");
@@ -37,7 +37,10 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
   const toggleButton = useRef<HTMLButtonElement>(null);
   const measured = useRef(false);
   const changing = useRef(false);
-  const dragStart = useRef<{ x: number; y: number } | null>(null);
+  const dragStart = useRef<{ x: number; y: number; screenX: number; screenY: number; pointer: number } | null>(null);
+  const dragFrame = useRef(0);
+  const dragMove = useRef<Promise<void> | null>(null);
+  const dragSettling = useRef(false);
   const dragged = useRef(false);
   const notes = useNotes();
   const chat = useChat();
@@ -53,6 +56,7 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
     setMetricsError("");
   });
   useNativeEvent("overlay-visible", () => setVisible(true));
+  useNativeEvent<boolean>("overlay-opens-up", ({ payload }) => setOpensUp(payload));
   useNativeEvent<"hide" | "exit">("overlay-lifecycle", ({ payload }) => { void finishLifecycle(payload); });
   useNativeEvent("overlay-blur", () => {
     if (visible && expanded && chat.recording.phase !== "permission") {
@@ -64,9 +68,10 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
     invoke<Metrics>("read_metrics").then((sample) => {
       if (!measured.current) setMetrics(sample);
     }).catch((error) => setMetricsError(messageFor(error)));
-    invoke<{ size: OverlaySize; visible: boolean }>("overlay_ready", { mode: initialMode })
-      .then(async ({ size, visible }) => {
-        if (visible) await waitForOverlaySize(size);
+    invoke<{ view: OverlayView; visible: boolean }>("overlay_ready", { mode: initialMode })
+      .then(async ({ view, visible }) => {
+        if (visible) await waitForOverlaySize(view.size);
+        setOpensUp(view.opensUp);
         setVisible(visible);
       })
       .catch((error) => setError(messageFor(error)))
@@ -90,7 +95,7 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
   }
 
   async function resize(next: OverlayMode, trigger: "manual" | "outside" | "preference") {
-    if (changing.current) return;
+    if (changing.current || dragStart.current || dragSettling.current) return;
     changing.current = true;
     setError("");
     try {
@@ -127,10 +132,11 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
   async function applyLayout(next: OverlayMode, remember: boolean) {
     flushSync(() => setSizing(true));
     await paintOverlayBeforeResize();
-    const size = await invoke<OverlaySize>("set_overlay", { mode: next, remember });
-    await waitForOverlaySize(size);
+    const view = await invoke<OverlayView>("set_overlay", { mode: next, remember });
+    await waitForOverlaySize(view.size);
     flushSync(() => {
       setMode(next);
+      setOpensUp(view.opensUp);
       setSizing(false);
       setCollapsing(false);
       if (remember && next !== "expanded") setCollapsedMode(next);
@@ -141,24 +147,51 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
     return resize(expanded ? collapsedMode : "expanded", "manual");
   }
 
-  function startDrag(event: PointerEvent<HTMLSpanElement>) {
-    if (event.button !== 0) return;
-    dragStart.current = { x: event.clientX, y: event.clientY };
+  function startDrag(event: PointerEvent<HTMLButtonElement>) {
+    if (!event.isPrimary || event.button !== 0 || changing.current || dragSettling.current) return;
     dragged.current = false;
+    dragStart.current = { x: event.clientX, y: event.clientY, screenX: event.screenX, screenY: event.screenY, pointer: event.pointerId };
+    event.currentTarget.setPointerCapture(event.pointerId);
   }
 
-  function moveDrag(event: PointerEvent<HTMLSpanElement>) {
+  function moveDrag(event: PointerEvent<HTMLButtonElement>) {
     const start = dragStart.current;
-    if (!start || dragged.current) return;
-    if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) return;
+    if (!start || start.pointer !== event.pointerId || !(event.buttons & 1)) return;
+    if (!dragged.current && Math.hypot(event.screenX - start.screenX, event.screenY - start.screenY) < 4) return;
     dragged.current = true;
-    dragStart.current = null;
     event.preventDefault();
-    void getCurrentWindow().startDragging();
+    if (!dragFrame.current) {
+      dragFrame.current = window.requestAnimationFrame(() => {
+        dragFrame.current = 0;
+        if (dragMove.current) return;
+        dragMove.current = invoke<void>("drag_overlay", { grabX: start.x, grabY: start.y, done: false })
+          .catch((error) => setError(messageFor(error)))
+          .finally(() => { dragMove.current = null; });
+      });
+    }
   }
 
-  function endDrag() {
+  function cancelDrag() {
+    window.cancelAnimationFrame(dragFrame.current);
+    dragFrame.current = 0;
     dragStart.current = null;
+  }
+
+  async function endDrag(event: PointerEvent<HTMLButtonElement>) {
+    const start = dragStart.current;
+    if (!start || start.pointer !== event.pointerId) return;
+    cancelDrag();
+    if (!dragged.current && Math.hypot(event.screenX - start.screenX, event.screenY - start.screenY) < 4) return;
+    dragged.current = true;
+    dragSettling.current = true;
+    try {
+      await dragMove.current;
+      await invoke("drag_overlay", { grabX: start.x, grabY: start.y, done: true });
+    } catch (error) {
+      setError(messageFor(error));
+    } finally {
+      dragSettling.current = false;
+    }
   }
 
   async function select(next: Tab) {
@@ -189,7 +222,7 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
   const modeLabel = otherMode === "logo" ? "Ringkas ke logo saja" : "Ringkas ke kapsul";
 
   return (
-    <main className={`shell ${mode}${sizing ? " sizing" : ""}${expanded && tab === "music" ? " listening" : ""}`} onKeyDown={(event) => {
+    <main className={`shell ${mode}${sizing ? " sizing" : ""}${expanded && opensUp ? " opens-up" : ""}${expanded && tab === "music" ? " listening" : ""}`} onKeyDown={(event) => {
       if (!event.nativeEvent.isComposing && event.key === "Escape" && expanded) {
         event.preventDefault();
         if (tab === "chat" && settingsOpen) setSettingsOpen(false);
@@ -200,17 +233,13 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
         <button ref={toggleButton} className="capsule" aria-expanded={expanded}
           aria-label={expanded ? "Ringkas CherryAir" : "Buka CherryAir"}
           aria-description={mode === "logo" ? undefined : metrics.cpu === null ? "Sedang mengukur CPU dan RAM" : `CPU ${percent(metrics.cpu)}, RAM ${percent(ramPercent(metrics))}`}
-          onClick={() => void toggle()}>
-          <span className="brand drag-region"
-            onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag}
-            onPointerCancel={endDrag}
-            onClick={(event) => {
-              if (dragged.current) {
-                event.preventDefault();
-                event.stopPropagation();
-                dragged.current = false;
-              }
-            }}>
+          onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag}
+          onPointerCancel={cancelDrag} onLostPointerCapture={cancelDrag}
+          onClick={(event) => {
+            if (event.detail !== 0 && dragged.current) return;
+            void toggle();
+          }}>
+          <span className="brand">
             <img className="brand-icon" src={logo} width={38} height={38} alt="" draggable={false} />
             {mode !== "logo" && <span>CherryAir</span>}
           </span>
@@ -219,7 +248,7 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
               <span className="mini-metric cpu"><Cpu size={13} /><span>CPU</span><strong>{percent(metrics.cpu)}</strong></span>
               <span className="mini-metric ram"><MemoryStick size={13} /><span>RAM</span><strong>{percent(ramPercent(metrics))}</strong></span>
             </span>
-            <span className="chevron">{expanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}</span>
+            <span className="chevron">{expanded && !opensUp ? <ChevronUp size={16} /> : <ChevronDown size={16} />}</span>
           </>}
         </button>
         {expanded && <button className="icon-button mode-button" aria-label={modeLabel} title={modeLabel}

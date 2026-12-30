@@ -3,7 +3,6 @@ mod spotify;
 use crate::notes::Storage;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::{
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -22,8 +21,6 @@ use windows::{
 const WINDOWS_TO_UNIX_EPOCH_MS: i64 = 11_644_473_600_000;
 const MAX_COVER_BYTES: u32 = 1024 * 1024;
 const MAX_LYRIC_BYTES: usize = 64 * 1024;
-const YTMUSIC_API_KEY: &str = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30";
-const YTMUSIC_ORIGIN: &str = "https://music.youtube.com";
 
 #[derive(Default)]
 pub struct Music(Mutex<MusicState>);
@@ -359,23 +356,12 @@ fn lyric_key(title: &str, artist: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn read_lyrics(
+pub fn read_lyrics(
     storage: State<'_, Storage>,
     title: String,
     artist: String,
-    duration_ms: Option<u64>,
 ) -> Result<Option<String>, String> {
-    let key = lyric_key(&title, &artist)?;
-    if let Some(local) = storage.setting(&key)? {
-        return Ok(Some(local));
-    }
-    if let Ok(lyrics) = fetch_lrclib_lyrics(&title, &artist, duration_ms).await {
-        return Ok(Some(lyrics));
-    }
-    match fetch_ytmusic_lyrics(&title, &artist).await {
-        Ok(lyrics) => Ok(Some(lyrics)),
-        Err(_) => Ok(None),
-    }
+    storage.setting(&lyric_key(&title, &artist)?)
 }
 
 #[tauri::command]
@@ -389,238 +375,6 @@ pub fn save_lyrics(
         return Err("Isi lirik terlebih dahulu. Panjang maksimum 64 KB.".into());
     }
     storage.save_setting(&lyric_key(&title, &artist)?, &text)
-}
-
-async fn fetch_lrclib_lyrics(
-    title: &str,
-    artist: &str,
-    duration_ms: Option<u64>,
-) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("CherryAir/0.1")
-        .build()
-        .map_err(|_| "Klien lirik sinkron tidak dapat dibuat.".to_string())?;
-    let query = format!("{} {}", title.trim(), artist.trim());
-    let response = client
-        .get("https://lrclib.net/api/search")
-        .query(&[("q", query)])
-        .send()
-        .await
-        .map_err(|_| "Tidak dapat terhubung ke layanan lirik sinkron.".to_string())?;
-    if !response.status().is_success() {
-        return Err("Layanan lirik sinkron menolak permintaan.".into());
-    }
-    let results: Value = response
-        .json()
-        .await
-        .map_err(|_| "Respons lirik sinkron tidak dapat dibaca.".to_string())?;
-    let items = results
-        .as_array()
-        .ok_or_else(|| "Lirik sinkron tidak ditemukan.".to_string())?;
-    let duration_seconds = duration_ms.map(|duration| duration as f64 / 1000.0);
-    let timed = items
-        .iter()
-        .filter(|item| {
-            item.get("syncedLyrics")
-                .and_then(Value::as_str)
-                .is_some_and(|lyrics| !lyrics.trim().is_empty())
-        })
-        .min_by_key(|item| {
-            duration_seconds
-                .and_then(|duration| {
-                    item.get("duration")
-                        .and_then(Value::as_f64)
-                        .map(|candidate| (candidate - duration).abs() as i64)
-                })
-                .unwrap_or(i64::MAX)
-        })
-        .ok_or_else(|| "Lirik sinkron tidak ditemukan.".to_string())?;
-    timed
-        .get("syncedLyrics")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "Lirik sinkron tidak ditemukan.".into())
-}
-
-async fn fetch_ytmusic_lyrics(title: &str, artist: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
-        )
-        .build()
-        .map_err(|_| "Klien YouTube Music tidak dapat dibuat.".to_string())?;
-    let context = json!({
-        "client": {
-            "clientName": "WEB_REMIX",
-            "clientVersion": "1.20251210.01.00",
-            "hl": "id",
-            "gl": "ID"
-        }
-    });
-    let query = format!("{} {}", title.trim(), artist.trim())
-        .trim()
-        .to_string();
-    let search = post_ytmusic(
-        &client,
-        "search",
-        json!({ "context": context.clone(), "query": query, "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA==" }),
-    )
-    .await?;
-    let video_id = find_search_video(&search)
-        .ok_or_else(|| "Lagu tidak ditemukan di YouTube Music.".to_string())?;
-    let next = post_ytmusic(
-        &client,
-        "next",
-        json!({ "context": context.clone(), "videoId": video_id }),
-    )
-    .await?;
-    let browse_id = find_lyrics_browse_id(&next)
-        .ok_or_else(|| "Lirik tidak tersedia di YouTube Music.".to_string())?;
-    let lyrics = post_ytmusic(
-        &client,
-        "browse",
-        json!({ "context": context, "browseId": browse_id }),
-    )
-    .await?;
-    extract_lyrics(&lyrics).ok_or_else(|| "Lirik tidak tersedia di YouTube Music.".to_string())
-}
-
-async fn post_ytmusic(
-    client: &reqwest::Client,
-    endpoint: &str,
-    body: Value,
-) -> Result<Value, String> {
-    let response = client
-        .post(format!(
-            "{YTMUSIC_ORIGIN}/youtubei/v1/{endpoint}?key={YTMUSIC_API_KEY}&prettyPrint=false"
-        ))
-        .json(&body)
-        .send()
-        .await
-        .map_err(|_| "Tidak dapat terhubung ke YouTube Music.".to_string())?;
-    if !response.status().is_success() {
-        return Err("YouTube Music menolak permintaan lirik.".into());
-    }
-    response
-        .json()
-        .await
-        .map_err(|_| "Respons YouTube Music tidak dapat dibaca.".into())
-}
-
-fn find_search_video(value: &Value) -> Option<String> {
-    fn visit(value: &Value) -> Option<String> {
-        match value {
-            Value::Object(map) => {
-                if let Some(id) = map.get("videoId").and_then(Value::as_str) {
-                    return Some(id.to_string());
-                }
-                for child in map.values() {
-                    if let Some(id) = visit(child) {
-                        return Some(id);
-                    }
-                }
-            }
-            Value::Array(items) => {
-                for child in items {
-                    if let Some(id) = visit(child) {
-                        return Some(id);
-                    }
-                }
-            }
-            _ => {}
-        }
-        None
-    }
-
-    visit(value)
-}
-
-fn find_lyrics_browse_id(value: &Value) -> Option<String> {
-    fn visit(value: &Value) -> Option<String> {
-        match value {
-            Value::Object(map) => {
-                if let Some(browse_id) = map
-                    .get("browseEndpoint")
-                    .and_then(|endpoint| endpoint.get("browseId"))
-                    .and_then(Value::as_str)
-                    .filter(|id| id.starts_with("MPLY"))
-                {
-                    return Some(browse_id.to_string());
-                }
-                for child in map.values() {
-                    if let Some(id) = visit(child) {
-                        return Some(id);
-                    }
-                }
-            }
-            Value::Array(items) => {
-                for child in items {
-                    if let Some(id) = visit(child) {
-                        return Some(id);
-                    }
-                }
-            }
-            _ => {}
-        }
-        None
-    }
-    visit(value)
-}
-
-fn extract_lyrics(value: &Value) -> Option<String> {
-    fn visit(value: &Value) -> Option<String> {
-        match value {
-            Value::Object(map) => {
-                if map.contains_key("musicLyricsRenderer") {
-                    return text_from_runs(map.get("musicLyricsRenderer")?);
-                }
-                if let Some(shelf) = map.get("musicDescriptionShelfRenderer") {
-                    if let Some(description) = shelf.get("description") {
-                        return text_from_runs(description);
-                    }
-                }
-                for child in map.values() {
-                    if let Some(text) = visit(child) {
-                        return Some(text);
-                    }
-                }
-            }
-            Value::Array(items) => {
-                for child in items {
-                    if let Some(text) = visit(child) {
-                        return Some(text);
-                    }
-                }
-            }
-            _ => {}
-        }
-        None
-    }
-    visit(value).filter(|text| !text.trim().is_empty())
-}
-
-fn text_from_runs(value: &Value) -> Option<String> {
-    fn collect(value: &Value, output: &mut String) {
-        match value {
-            Value::Object(map) => {
-                if let Some(text) = map.get("text").and_then(Value::as_str) {
-                    output.push_str(text);
-                }
-                for child in map.values() {
-                    collect(child, output);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    collect(item, output);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut text = String::new();
-    collect(value, &mut text);
-    (!text.is_empty()).then(|| text.replace("\r\n", "\n"))
 }
 
 #[tauri::command]

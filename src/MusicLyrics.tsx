@@ -23,10 +23,9 @@ function timedLines(text: string): Line[] {
   return lines.some((line) => line.text) ? lines.sort((first, second) => first.time - second.time) : [];
 }
 
-export function MusicLyrics({ title, artist, duration, position, openSpotifyTrack }: {
+export function MusicLyrics({ title, artist, position, openSpotifyTrack }: {
   title: string;
   artist: string;
-  duration: number | null;
   position: number | null;
   openSpotifyTrack: () => void;
 }) {
@@ -49,10 +48,7 @@ export function MusicLyrics({ title, artist, duration, position, openSpotifyTrac
 
   useEffect(() => {
     let stopped = false;
-    setText("");
-    setError("");
-    setLoaded(false);
-    invoke<string | null>("read_lyrics", { title, artist, durationMs: duration }).then((result) => {
+    invoke<string | null>("read_lyrics", { title, artist }).then((result) => {
       if (!stopped) setText(result ?? "");
     }).catch((error) => {
       if (!stopped) setError(messageFor(error));
@@ -60,7 +56,7 @@ export function MusicLyrics({ title, artist, duration, position, openSpotifyTrac
       if (!stopped) setLoaded(true);
     });
     return () => { stopped = true; };
-  }, [title, artist, duration]);
+  }, [title, artist]);
 
   useEffect(() => {
     const panel = viewport.current;
@@ -95,8 +91,7 @@ export function MusicLyrics({ title, artist, duration, position, openSpotifyTrac
           Buka di Spotify <ArrowUpRight size={14} />
         </button>
       </header>
-      {!editing && !loaded && <p className="lyrics-empty">Mencari lirik di YouTube Music…</p>}
-      {!editing && loaded && !text && !error && <p className="lyrics-empty">Lirik tidak ditemukan di YouTube Music. Kamu bisa menambahkan lirik lokal.</p>}
+      {!editing && !text && <p className="lyrics-empty">Klik ikon mikrofon di pemutar Spotify untuk melihat lirik lagu ini jika tersedia.</p>}
       {editing ? (
         <form className="lyrics-editor" onSubmit={save}>
           <textarea autoFocus aria-label="Lirik lagu" aria-describedby="lyric-format" value={draft}

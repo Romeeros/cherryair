@@ -31,6 +31,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             overlay::get_collapsed_mode,
+            overlay::drag_overlay,
             overlay::set_overlay,
             overlay::overlay_ready,
             overlay::finish_lifecycle,

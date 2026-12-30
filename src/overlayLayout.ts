@@ -3,6 +3,11 @@ export interface OverlaySize {
   height: number;
 }
 
+export interface OverlayView {
+  size: OverlaySize;
+  opensUp: boolean;
+}
+
 export function waitForOverlaySize(size: OverlaySize): Promise<void> {
   function matches() {
     const scale = window.devicePixelRatio;

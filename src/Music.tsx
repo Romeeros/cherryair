@@ -204,7 +204,7 @@ export function Music({ active }: { active: boolean }) {
             </div>
           </div>
           {track.title.trim() && <MusicLyrics key={JSON.stringify([track.title, track.artist])}
-            title={track.title} artist={track.artist} duration={duration} position={position}
+            title={track.title} artist={track.artist} position={position}
             openSpotifyTrack={() => void openSpotifyTrack()} />}
         </>
       ) : (

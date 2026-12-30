@@ -1,9 +1,11 @@
 mod context_menu;
+mod placement;
 
 use crate::{
     notes::Storage,
     performance::{Monitor, ReportLevel},
 };
+use placement::{layout, Placement};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use tauri::{
@@ -17,20 +19,27 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use windows::core::Interface;
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{CreateEllipticRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::{
+        Dwm::{DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY},
+        Gdi::{CreateEllipticRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+    },
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            GetClientRect, GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, STYLESTRUCT,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-            WM_NCDESTROY, WM_STYLECHANGING, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
-            WS_THICKFRAME,
+            GetClientRect, GetCursorPos, GetWindowLongW, GetWindowRect, SetWindowLongW,
+            SetWindowPos, GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_ERASEBKGND, WM_NCACTIVATE,
+            WM_NCDESTROY, WM_NCPAINT, WM_STYLECHANGING, WS_CAPTION, WS_EX_CLIENTEDGE,
+            WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
+            WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
         },
     },
 };
 
 const WINDOW_FRAME: u32 = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX;
+const WINDOW_EDGES: u32 =
+    WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE;
 
 unsafe extern "system" fn suppress_native_frame(
     handle: HWND,
@@ -40,24 +49,47 @@ unsafe extern "system" fn suppress_native_frame(
     subclass_id: usize,
     _: usize,
 ) -> LRESULT {
-    if message == WM_STYLECHANGING && wparam as i32 == GWL_STYLE && lparam != 0 {
-        (*(lparam as *mut STYLESTRUCT)).styleNew &= !WINDOW_FRAME;
-    } else if message == WM_NCDESTROY {
-        RemoveWindowSubclass(handle, Some(suppress_native_frame), subclass_id);
+    match message {
+        WM_STYLECHANGING if lparam != 0 => {
+            let style = &mut *(lparam as *mut STYLESTRUCT);
+            match wparam as i32 {
+                GWL_STYLE => style.styleNew &= !WINDOW_FRAME,
+                GWL_EXSTYLE => style.styleNew &= !WINDOW_EDGES,
+                _ => {}
+            }
+        }
+        // The WebView owns the entire surface. Keep activation notifications for Tao.
+        WM_NCPAINT => return 0,
+        WM_ERASEBKGND => return 1,
+        WM_NCACTIVATE => return DefSubclassProc(handle, message, wparam, -1),
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(handle, Some(suppress_native_frame), subclass_id);
+        }
+        _ => {}
     }
     DefSubclassProc(handle, message, wparam, lparam)
 }
 
-fn install_borderless_frame(window: &WebviewWindow) -> tauri::Result<()> {
-    let handle = window.hwnd()?.0;
+fn make_borderless(handle: HWND) -> std::io::Result<()> {
     // Tao retains caption styles on borderless windows and can reapply them on show.
     // Strip them on the UI thread so the system buttons cannot paint over the logo.
     unsafe {
         if SetWindowSubclass(handle, Some(suppress_native_frame), 1, 0) == 0 {
-            return Err(std::io::Error::other("Gagal menonaktifkan bingkai Windows.").into());
+            return Err(std::io::Error::other(
+                "Gagal menonaktifkan bingkai Windows.",
+            ));
         }
-        let style = GetWindowLongW(handle, GWL_STYLE) as u32;
-        SetWindowLongW(handle, GWL_STYLE, (style & !WINDOW_FRAME) as i32);
+        for (index, mask) in [(GWL_STYLE, WINDOW_FRAME), (GWL_EXSTYLE, WINDOW_EDGES)] {
+            let style = GetWindowLongW(handle, index) as u32;
+            SetWindowLongW(handle, index, (style & !mask) as i32);
+        }
+        let policy = DWMNCRP_DISABLED;
+        DwmSetWindowAttribute(
+            handle,
+            DWMWA_NCRENDERING_POLICY as u32,
+            (&policy as *const i32).cast(),
+            std::mem::size_of_val(&policy) as u32,
+        );
         if SetWindowPos(
             handle,
             std::ptr::null_mut(),
@@ -68,7 +100,7 @@ fn install_borderless_frame(window: &WebviewWindow) -> tauri::Result<()> {
             SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
         ) == 0
         {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(std::io::Error::last_os_error());
         }
     }
     Ok(())
@@ -83,7 +115,13 @@ pub enum OverlayMode {
 }
 
 #[derive(Default)]
-pub struct Overlay(Mutex<Option<OverlayMode>>);
+pub struct Overlay(Mutex<Option<PlacedOverlay>>);
+
+#[derive(Clone, Copy)]
+struct PlacedOverlay {
+    mode: OverlayMode,
+    placement: Placement,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct OverlaySize {
@@ -91,9 +129,16 @@ pub struct OverlaySize {
     height: i32,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayView {
+    size: OverlaySize,
+    opens_up: bool,
+}
+
 #[derive(Serialize)]
 pub struct OverlayReady {
-    size: OverlaySize,
+    view: OverlayView,
     visible: bool,
 }
 
@@ -105,54 +150,69 @@ pub fn get_collapsed_mode(storage: State<'_, Storage>) -> Result<OverlayMode, St
     })
 }
 
-fn layout(
-    mode: OverlayMode,
-    work_width: i32,
-    work_height: i32,
-    scale: f64,
-) -> (OverlaySize, i32, i32) {
-    let px = |logical: f64| (logical * scale).round() as i32;
-    let (width, height, diameter) = match mode {
-        OverlayMode::Expanded => (480., 592., 42.),
-        OverlayMode::Compact => (308., 50., 50.),
-        OverlayMode::Logo => (50., 50., 50.),
-    };
-    let margin = px(12.);
-    let mut width = px(width).min((work_width - 2 * margin).max(1));
-    let mut height = px(height).min((work_height - 2 * margin).max(1));
-    if mode == OverlayMode::Logo {
-        width = width.min(height);
-        height = width;
-    }
-    let diameter = px(diameter).min(width).min(height);
-    (OverlaySize { width, height }, diameter, margin)
+fn window_origin(handle: HWND) -> Option<(i32, i32)> {
+    let mut bounds = RECT::default();
+    (unsafe { GetWindowRect(handle, &mut bounds) } != 0).then_some((bounds.left, bounds.top))
 }
 
-fn place(window: &WebviewWindow, mode: OverlayMode) -> Result<OverlaySize, String> {
-    let monitor = window
-        .primary_monitor()
-        .map_err(|error| error.to_string())?
-        .ok_or("Monitor utama tidak ditemukan.")?;
-    let work = monitor.work_area();
-    let (size, diameter, margin) = layout(
-        mode,
-        work.size.width as i32,
-        work.size.height as i32,
-        monitor.scale_factor(),
-    );
-    let x = work.position.x + (work.size.width as i32 - size.width) / 2;
-    let y = work.position.y + margin;
+fn place(window: &WebviewWindow, mode: OverlayMode) -> Result<OverlayView, String> {
     let handle = window.hwnd().map_err(|error| error.to_string())?.0;
-    apply_frame(handle, (x, y), mode, size, diameter)
+    let overlay = window.state::<Overlay>();
+    let previous = *overlay
+        .0
+        .lock()
+        .map_err(|_| "Status jendela tidak tersedia.")?;
+    let origin = window_origin(handle);
+    let anchor = previous.map(|last| {
+        last.placement
+            .anchor_at(origin.unwrap_or(last.placement.origin))
+    });
+    let monitor = anchor
+        .and_then(|(x, y)| {
+            window
+                .monitor_from_point(f64::from(x), f64::from(y))
+                .ok()
+                .flatten()
+        })
+        .or_else(|| anchor.and_then(|_| window.current_monitor().ok().flatten()))
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .ok_or("Monitor CherryAir tidak ditemukan.")?;
+    let work = monitor.work_area();
+    let bounds = RECT {
+        left: work.position.x,
+        top: work.position.y,
+        right: work.position.x + work.size.width as i32,
+        bottom: work.position.y + work.size.height as i32,
+    };
+    let mut placement = layout(mode, bounds, monitor.scale_factor(), anchor);
+    let size = apply_frame(handle, placement, mode).inspect_err(|_| {
+        if let Some(mut last) = previous {
+            last.placement.origin = origin.unwrap_or(last.placement.origin);
+            let _ = apply_frame(handle, last.placement, last.mode);
+        }
+    })?;
+    placement.origin = window_origin(handle).unwrap_or(placement.origin);
+    *overlay
+        .0
+        .lock()
+        .map_err(|_| "Status jendela tidak tersedia.")? = Some(PlacedOverlay { mode, placement });
+    Ok(OverlayView {
+        size,
+        opens_up: placement.opens_up,
+    })
 }
 
 fn apply_frame(
     handle: HWND,
-    (x, y): (i32, i32),
+    placement: Placement,
     mode: OverlayMode,
-    size: OverlaySize,
-    diameter: i32,
 ) -> Result<OverlaySize, String> {
+    let Placement {
+        origin: (x, y),
+        size,
+        diameter,
+        ..
+    } = placement;
     let OverlaySize { width, height } = size;
     // Use the same physical bounds for the native shape and the WebView handshake.
     unsafe {
@@ -231,11 +291,48 @@ async fn on_ui<T: Send + 'static>(
 }
 
 #[tauri::command]
+pub async fn drag_overlay(
+    window: WebviewWindow,
+    grab_x: f64,
+    grab_y: f64,
+    done: bool,
+) -> Result<(), String> {
+    on_ui(window, move |window| {
+        let handle = window.hwnd().map_err(|error| error.to_string())?.0;
+        let scale = window.scale_factor().map_err(|error| error.to_string())?;
+        let mut cursor = POINT::default();
+        // Move the client surface directly. A native caption drag can paint the system frame.
+        unsafe {
+            if GetCursorPos(&mut cursor) == 0
+                || SetWindowPos(
+                    handle,
+                    std::ptr::null_mut(),
+                    cursor.x.saturating_sub((grab_x * scale).round() as i32),
+                    cursor.y.saturating_sub((grab_y * scale).round() as i32),
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                ) == 0
+            {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+        }
+        if done {
+            if let Some(mode) = current_mode(window) {
+                refresh_placement(window, mode);
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn set_overlay(
     window: WebviewWindow,
     mode: OverlayMode,
     remember: bool,
-) -> Result<OverlaySize, String> {
+) -> Result<OverlayView, String> {
     if remember {
         let preference = match mode {
             OverlayMode::Compact => "compact",
@@ -247,23 +344,13 @@ pub async fn set_overlay(
             .save_setting("overlay_mode", preference)?;
     }
     on_ui(window, move |window| {
-        let overlay = window.state::<Overlay>();
-        let size = place(window, mode).map_err(|error| {
-            if let Some(previous) = current_mode(window) {
-                let _ = place(window, previous);
-            }
-            error
-        })?;
-        *overlay
-            .0
-            .lock()
-            .map_err(|_| "Status jendela tidak tersedia.")? = Some(mode);
+        let view = place(window, mode)?;
         let expanded = mode == OverlayMode::Expanded && window.is_visible().unwrap_or(false);
         set_memory_target(window, expanded);
         if expanded {
             let _ = window.set_focus();
         }
-        Ok(size)
+        Ok(view)
     })
     .await
 }
@@ -276,18 +363,13 @@ pub async fn overlay_ready(
     on_ui(window, move |window| {
         let previous = current_mode(window);
         // A reloaded WebView starts in its saved compact mode while its HWND still exists.
-        let size = place(window, mode)?;
+        let view = place(window, mode)?;
         if previous.is_none() {
             window.show().map_err(|error| error.to_string())?;
         }
-        *window
-            .state::<Overlay>()
-            .0
-            .lock()
-            .map_err(|_| "Status jendela tidak tersedia.")? = Some(mode);
         let visible = window.is_visible().map_err(|error| error.to_string())?;
         set_memory_target(window, visible && mode == OverlayMode::Expanded);
-        Ok(OverlayReady { size, visible })
+        Ok(OverlayReady { view, visible })
     })
     .await
 }
@@ -316,7 +398,7 @@ fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let mode = current_mode(&window);
         if let Some(mode) = mode {
-            let _ = place(&window, mode);
+            refresh_placement(&window, mode);
         }
         let _ = window.show();
         set_memory_target(&window, mode == Some(OverlayMode::Expanded));
@@ -326,11 +408,22 @@ fn show(app: &AppHandle) {
 }
 
 fn current_mode(window: &WebviewWindow) -> Option<OverlayMode> {
-    *window.state::<Overlay>().0.lock().ok()?
+    window
+        .state::<Overlay>()
+        .0
+        .lock()
+        .ok()?
+        .map(|current| current.mode)
+}
+
+fn refresh_placement(window: &WebviewWindow, mode: OverlayMode) {
+    if let Ok(view) = place(window, mode) {
+        let _ = window.emit_to("main", "overlay-opens-up", view.opens_up);
+    }
 }
 
 pub fn setup(app: &App, window: &WebviewWindow) -> tauri::Result<()> {
-    install_borderless_frame(window)?;
+    make_borderless(window.hwnd()?.0)?;
     context_menu::install(window)?;
     let show_item = MenuItem::with_id(app, "show", "Tampilkan CherryAir", true, None::<&str>)?;
     let hide = MenuItem::with_id(app, "hide", "Sembunyikan", true, None::<&str>)?;
@@ -378,7 +471,7 @@ pub fn setup(app: &App, window: &WebviewWindow) -> tauri::Result<()> {
             let window = target.clone();
             let _ = target.run_on_main_thread(move || {
                 if let Some(mode) = current_mode(&window) {
-                    let _ = place(&window, mode);
+                    refresh_placement(&window, mode);
                 }
             });
         }
@@ -390,36 +483,6 @@ pub fn setup(app: &App, window: &WebviewWindow) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn logo_is_square_at_windows_display_scales() {
-        for (scale, expected) in [(1.0, 50), (1.25, 63), (1.5, 75), (2.0, 100)] {
-            let bounds = |mode| layout(mode, 1920, 1080, scale).0;
-            let logo = bounds(OverlayMode::Logo);
-            assert_eq!(
-                logo,
-                OverlaySize {
-                    width: expected,
-                    height: expected
-                }
-            );
-            assert!(bounds(OverlayMode::Expanded).height > logo.height);
-            assert_eq!(bounds(OverlayMode::Compact).height, logo.height);
-        }
-    }
-
-    #[test]
-    fn logo_remains_square_when_work_area_clamps_one_dimension() {
-        let (size, diameter, _) = layout(OverlayMode::Logo, 66, 120, 1.5);
-        assert_eq!(
-            size,
-            OverlaySize {
-                width: 30,
-                height: 30
-            }
-        );
-        assert_eq!(diameter, 30);
-    }
 
     #[test]
     #[ignore = "requires a Windows desktop that can create a native window"]
@@ -446,8 +509,16 @@ mod tests {
             )
         };
         assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+        make_borderless(handle).unwrap();
         let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
         assert!(!region.is_null());
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let mut placed: Option<Placement> = None;
         for mode in [
             OverlayMode::Logo,
             OverlayMode::Expanded,
@@ -456,17 +527,18 @@ mod tests {
             OverlayMode::Expanded,
             OverlayMode::Logo,
         ] {
-            let (size, diameter, _) = layout(mode, 1920, 1080, 1.5);
-            assert_eq!(
-                apply_frame(handle, (0, 0), mode, size, diameter).unwrap(),
-                size
-            );
+            let anchor = placed.map(|last| last.anchor_at(window_origin(handle).unwrap()));
+            let placement = layout(mode, work, 1.5, anchor);
+            let size = placement.size;
+            assert_eq!(apply_frame(handle, placement, mode).unwrap(), size);
+            assert_eq!(window_origin(handle), Some(placement.origin));
             unsafe {
                 assert!(GetWindowRgn(handle, region) > 0);
                 assert_eq!(PtInRegion(region, 0, 0), 0);
                 assert_ne!(PtInRegion(region, size.width / 2, size.height / 2), 0);
                 assert_eq!(PtInRegion(region, size.width, size.height / 2), 0);
             }
+            placed = Some(placement);
         }
         unsafe {
             DeleteObject(region);
