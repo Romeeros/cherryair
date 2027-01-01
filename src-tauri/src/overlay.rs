@@ -111,6 +111,7 @@ fn make_borderless(handle: HWND) -> std::io::Result<()> {
 pub enum OverlayMode {
     Compact,
     Logo,
+    Player,
     Expanded,
 }
 
@@ -331,13 +332,15 @@ pub async fn drag_overlay(
 pub async fn set_overlay(
     window: WebviewWindow,
     mode: OverlayMode,
-    remember: bool,
+    preference: Option<OverlayMode>,
 ) -> Result<OverlayView, String> {
-    if remember {
-        let preference = match mode {
+    if let Some(preference) = preference {
+        let preference = match preference {
             OverlayMode::Compact => "compact",
             OverlayMode::Logo => "logo",
-            OverlayMode::Expanded => return Err("Panel terbuka bukan mode ringkas.".into()),
+            OverlayMode::Player | OverlayMode::Expanded => {
+                return Err("Pilihan mode ringkas tidak valid.".into())
+            }
         };
         window
             .state::<Storage>()

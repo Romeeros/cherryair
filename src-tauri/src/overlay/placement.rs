@@ -30,6 +30,7 @@ pub(super) fn layout(
         OverlayMode::Expanded => (480., 592., 42.),
         OverlayMode::Compact => (308., 50., 50.),
         OverlayMode::Logo => (50., 50., 50.),
+        OverlayMode::Player => (320., 50., 34.),
     };
     let work_width = (work.right - work.left).max(1);
     let work_height = (work.bottom - work.top).max(1);
@@ -127,6 +128,26 @@ mod tests {
             Some(opened.anchor_at(opened.origin)),
         );
         assert_eq!(closed.origin, (75, 950));
+    }
+
+    #[test]
+    fn the_music_capsule_expands_width_without_moving_the_badge_anchor() {
+        let anchor = Some((120, 990));
+        let logo = layout(OverlayMode::Logo, WORK, 1.0, anchor);
+        let player = layout(OverlayMode::Player, WORK, 1.0, Some(logo.anchor));
+        assert_eq!(
+            player.size,
+            OverlaySize {
+                width: 320,
+                height: 50
+            }
+        );
+        assert_eq!(player.anchor, logo.anchor);
+        assert_eq!(player.origin.1, logo.origin.1);
+        assert_eq!(
+            layout(OverlayMode::Logo, WORK, 1.0, Some(player.anchor)).origin,
+            logo.origin
+        );
     }
 
     #[test]

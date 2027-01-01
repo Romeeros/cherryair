@@ -48,7 +48,9 @@ Buka tab **Musik** lalu klik **Spotify Web**, atau masukkan judul lagu dan klik 
 
 CherryAir menampilkan sampul kalau pemutar mengirimkannya lewat sesi media Windows. Di bagian **Lirik**, klik **Buka di Spotify** untuk kembali ke pemutar yang terdeteksi atau membuka pencarian berdasarkan judul dan artis. Klik ikon mikrofon di pemutar Spotify untuk melihat lirik resmi jika tersedia. [Panduan lirik Spotify](https://support.spotify.com/us/article/lyrics/)
 
-Klik **Tambah lirik lokal** untuk menempel teks yang kamu punya. Teks bertanda waktu `.lrc`, seperti `[01:23.45]`, mengikuti posisi pemutaran. Lirik tersimpan di komputer untuk judul dan artis tersebut.
+Saat lagu diputar, kapsul ringkas menampilkan sampul, judul, dan satu baris lirik sinkron jika tersedia. Klik kapsul untuk membuka tab Musik. Setelah pemutaran dijeda atau berhenti, CherryAir kembali ke mode logo atau CPU/RAM yang kamu pilih.
+
+Untuk mengikuti lagu secara otomatis di kapsul dan panel Musik, buka file `.lrc` yang kamu punya di Notepad, lalu salin isinya. Pilih **Tambah lirik lokal** untuk lagu yang sedang terdeteksi, tempel teksnya, lalu klik **Simpan lirik**. Baris bertanda waktu seperti `[01:23.45]` mengikuti posisi pemutaran. Lirik tersimpan di komputer untuk judul dan artis tersebut.
 
 ## Build dan installer
 

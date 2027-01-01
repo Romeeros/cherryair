@@ -1,28 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowUpRight, Music2, Pause, Play, Search, SkipBack, SkipForward } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
-import { MusicLyrics } from "./MusicLyrics";
+import { MusicLyrics, type useMusicLyrics } from "./MusicLyrics";
+import { type Track, type usePlayback } from "./playback";
 import { messageFor } from "./shared";
-
-interface Track {
-  id: number;
-  app: string;
-  title: string;
-  artist: string;
-  album: string;
-  playing: boolean;
-  canPrevious: boolean;
-  canTogglePlay: boolean;
-  canNext: boolean;
-  positionMs: number | null;
-  durationMs: number | null;
-  rate: number;
-}
-
-interface MusicSnapshot {
-  currentId: number | null;
-  tracks: Track[];
-}
 
 type Action = "previous" | "togglePlay" | "next";
 
@@ -32,7 +13,7 @@ function timestamp(milliseconds: number | null) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-function Cover({ track, active }: { track: Track; active: boolean }) {
+function Cover({ track, active, compact = false }: { track: Track; active: boolean; compact?: boolean }) {
   const [image, setImage] = useState<string | null>(null);
   const { id, title, artist, album } = track;
   useEffect(() => {
@@ -49,58 +30,30 @@ function Cover({ track, active }: { track: Track; active: boolean }) {
     return () => { stopped = true; window.clearTimeout(retry); };
   }, [active, id, title, artist, album]);
 
-  return <div className="music-cover">
-    {image ? <img src={image} alt="" decoding="async" onError={() => setImage(null)} /> : <Music2 size={35} />}
-  </div>;
+  return <span className={compact ? "player-artwork" : "music-cover"}>
+    {image ? <img src={image} alt="" decoding="async" draggable={false} onError={() => setImage(null)} /> : <Music2 size={compact ? 16 : 35} />}
+  </span>;
 }
 
-export function Music({ active }: { active: boolean }) {
+export function MusicCapsule({ track, lyric, active }: { track: Track; lyric: string; active: boolean }) {
+  return <>
+    <Cover key={JSON.stringify([track.id, track.title, track.artist, track.album])} track={track} active={active} compact />
+    <span className="player-caption">
+      <span className="player-title">{track.title}</span>
+      <span className={lyric ? "player-lyric" : "player-artist"}>{lyric || track.artist || track.app}</span>
+    </span>
+  </>;
+}
+
+export function Music({ active, playback, lyrics }: {
+  active: boolean;
+  playback: ReturnType<typeof usePlayback>;
+  lyrics: ReturnType<typeof useMusicLyrics>;
+}) {
   const [query, setQuery] = useState("");
-  const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [sample, setSample] = useState<{ snapshot: MusicSnapshot; received: number } | null>(null);
-  const [clock, setClock] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [statusError, setStatusError] = useState("");
   const [actionError, setActionError] = useState("");
-  const tracks = sample?.snapshot.tracks ?? [];
-  const track = tracks.find((item) => item.id === selectedId)
-    ?? tracks.find((item) => item.id === sample?.snapshot.currentId)
-    ?? tracks.find((item) => item.app === "Spotify")
-    ?? tracks[0];
-  const playing = track?.playing ?? false;
-
-  useEffect(() => {
-    if (!active) return;
-    let stopped = false;
-    let timer = 0;
-    async function poll() {
-      try {
-        const snapshot = await invoke<MusicSnapshot>("read_music");
-        if (stopped) return;
-        const received = performance.now();
-        setSample({ snapshot, received });
-        setClock(received);
-        setStatusError("");
-      } catch (error) {
-        if (!stopped) setStatusError(messageFor(error));
-      } finally {
-        if (!stopped) timer = window.setTimeout(poll, 1800);
-      }
-    }
-    void poll();
-    return () => { stopped = true; window.clearTimeout(timer); };
-  }, [active]);
-
-  useEffect(() => {
-    if (!active || !playing) return;
-    const timer = window.setInterval(() => setClock(performance.now()), 500);
-    return () => window.clearInterval(timer);
-  }, [active, playing]);
-
-  const duration = track?.durationMs ?? null;
-  const elapsedSinceSample = (sample && playing) ? Math.max(0, clock - sample.received) : 0;
-  const projected = track?.positionMs == null ? null : track.positionMs + elapsedSinceSample * track.rate;
-  const position = duration === null || projected === null ? projected : Math.min(projected, duration);
+  const { tracks, track, playing, position, duration, ready, statusError, selectTrack, refresh } = playback;
 
   async function openSpotify(search: string | null) {
     setActionError("");
@@ -133,10 +86,7 @@ export function Music({ active }: { active: boolean }) {
     setActionError("");
     try {
       await invoke("control_music", { id: track.id, action });
-      const snapshot = await invoke<MusicSnapshot>("read_music");
-      const received = performance.now();
-      setSample({ snapshot, received });
-      setClock(received);
+      await refresh();
     } catch (error) {
       setActionError(messageFor(error));
     } finally {
@@ -163,7 +113,7 @@ export function Music({ active }: { active: boolean }) {
       {tracks.length > 1 && (
         <label className="music-source">Sumber media
           <select value={track?.id ?? ""} onChange={(event) => {
-            setSelectedId(Number(event.target.value));
+            selectTrack(Number(event.target.value));
             setActionError("");
           }}>
             {tracks.map((item) => <option key={item.id} value={item.id}>{item.app} · {item.title || "Tanpa judul"}</option>)}
@@ -204,13 +154,12 @@ export function Music({ active }: { active: boolean }) {
             </div>
           </div>
           {track.title.trim() && <MusicLyrics key={JSON.stringify([track.title, track.artist])}
-            title={track.title} artist={track.artist} position={position}
-            openSpotifyTrack={() => void openSpotifyTrack()} />}
+            lyrics={lyrics} openSpotifyTrack={() => void openSpotifyTrack()} />}
         </>
       ) : (
         <div className="music-player empty-state music-empty">
           <div className="music-cover"><Music2 size={32} /></div>
-          <h2>{sample || statusError ? "Belum ada musik yang terdeteksi" : "Memeriksa pemutar Windows…"}</h2>
+          <h2>{ready || statusError ? "Belum ada musik yang terdeteksi" : "Memeriksa pemutar Windows…"}</h2>
           <p>Putar lagu di Spotify Web untuk melihat sampul, progres, dan kontrolnya di sini.</p>
         </div>
       )}

@@ -1,13 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { BarChart3, ChevronDown, ChevronUp, Circle, Cpu, FileText, MemoryStick, Music2, RectangleHorizontal, Sparkles } from "lucide-react";
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type PointerEvent } from "react";
 import { flushSync } from "react-dom";
 import logo from "../logo.png";
 import { Chat, useChat } from "./Chat";
-import { Music } from "./Music";
+import { Music, MusicCapsule } from "./Music";
+import { useMusicLyrics } from "./MusicLyrics";
 import { Notes, useNotes } from "./Notes";
 import { type OverlayView, paintOverlayBeforeResize, waitForOverlaySize } from "./overlayLayout";
 import { type Metrics, type MetricSummary, initialMetrics, ramPercent, Performance } from "./Performance";
+import { usePlayback } from "./playback";
 import { messageFor, percent, useNativeEvent } from "./shared";
 
 const tabs = [
@@ -19,7 +21,7 @@ const tabs = [
 
 type Tab = typeof tabs[number]["id"];
 export type CollapsedMode = "compact" | "logo";
-type OverlayMode = CollapsedMode | "expanded";
+type OverlayMode = CollapsedMode | "player" | "expanded";
 
 export function App({ initialMode }: { initialMode: CollapsedMode }) {
   const [mode, setMode] = useState<OverlayMode>(initialMode);
@@ -29,6 +31,7 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
   const [tab, setTab] = useState<Tab>("performance");
   const [visible, setVisible] = useState(false);
   const [sizing, setSizing] = useState(true);
+  const [pointerBusy, setPointerBusy] = useState(false);
   const [opensUp, setOpensUp] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [metrics, setMetrics] = useState(initialMetrics);
@@ -37,6 +40,7 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
   const toggleButton = useRef<HTMLButtonElement>(null);
   const measured = useRef(false);
   const changing = useRef(false);
+  const automaticAttempt = useRef<OverlayMode | null>(null);
   const dragStart = useRef<{ x: number; y: number; screenX: number; screenY: number; pointer: number } | null>(null);
   const dragFrame = useRef(0);
   const dragMove = useRef<Promise<void> | null>(null);
@@ -44,6 +48,25 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
   const dragged = useRef(false);
   const notes = useNotes();
   const chat = useChat();
+  const playback = usePlayback(visible, mode === "player" || (expanded && tab === "music"));
+  const playingTrack = playback.playing && Boolean(playback.track?.title.trim());
+  const wantedCollapsedMode = playingTrack ? "player" : collapsedMode;
+  const playerTrack = mode === "player" ? playback.track : undefined;
+  const showLyrics = expanded ? tab === "music" : playingTrack;
+  const lyrics = useMusicLyrics(playback.track, visible && showLyrics, playback.position);
+
+  const syncCapsule = useEffectEvent(() => {
+    if (!visible || expanded || mode === wantedCollapsedMode) {
+      automaticAttempt.current = null;
+      return;
+    }
+    if (sizing || pointerBusy || changing.current || automaticAttempt.current === wantedCollapsedMode) return;
+    automaticAttempt.current = wantedCollapsedMode;
+    void resize(wantedCollapsedMode, "automatic");
+  });
+  useEffect(() => {
+    syncCapsule();
+  }, [visible, expanded, mode, wantedCollapsedMode, sizing, pointerBusy]);
 
   useNativeEvent<Metrics>("performance-sample", ({ payload }) => {
     measured.current = true;
@@ -60,7 +83,7 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
   useNativeEvent<"hide" | "exit">("overlay-lifecycle", ({ payload }) => { void finishLifecycle(payload); });
   useNativeEvent("overlay-blur", () => {
     if (visible && expanded && chat.recording.phase !== "permission") {
-      void resize(collapsedMode, "outside");
+      void resize(wantedCollapsedMode, "outside");
     }
   });
 
@@ -78,7 +101,7 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
       .finally(() => setSizing(false));
   }, [initialMode]);
 
-  const reportLevel = !visible || mode === "logo" ? "silent"
+  const reportLevel = !visible || mode === "logo" || mode === "player" ? "silent"
     : expanded && tab === "performance" ? "detailed" : "summary";
   useEffect(() => {
     invoke("watch_metrics", { level: reportLevel }).catch((error) => setMetricsError(messageFor(error)));
@@ -94,10 +117,11 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
     if (!finished) setError("CherryAir masih terbuka karena perubahan catatan belum tersimpan.");
   }
 
-  async function resize(next: OverlayMode, trigger: "manual" | "outside" | "preference") {
+  async function resize(next: OverlayMode, trigger: "manual" | "outside" | "preference" | "automatic", preference?: CollapsedMode) {
     if (changing.current || dragStart.current || dragSettling.current) return;
     changing.current = true;
     setError("");
+    let focusHeader = false;
     try {
       if (expanded) {
         await notes.transition(async () => {
@@ -110,47 +134,55 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
             setCollapsing(true);
             await new Promise((resolve) => window.setTimeout(resolve, 105));
           }
-          await applyLayout(next, trigger === "preference");
+          await applyLayout(next, preference);
           if (trigger !== "outside") {
             setSettingsOpen(false);
-            toggleButton.current?.focus({ preventScroll: true });
+            focusHeader = true;
           }
         }, true);
       } else {
-        await applyLayout(next, false);
-        toggleButton.current?.focus({ preventScroll: true });
+        await applyLayout(next, preference);
+        focusHeader = trigger !== "automatic";
       }
     } catch (error) {
       setError(messageFor(error));
     } finally {
       changing.current = false;
       setCollapsing(false);
-      setSizing(false);
+      if (focusHeader) {
+        flushSync(() => setSizing(false));
+        toggleButton.current?.focus({ preventScroll: true });
+      } else {
+        setSizing(false);
+      }
     }
   }
 
-  async function applyLayout(next: OverlayMode, remember: boolean) {
+  async function applyLayout(next: OverlayMode, preference?: CollapsedMode) {
     flushSync(() => setSizing(true));
     await paintOverlayBeforeResize();
-    const view = await invoke<OverlayView>("set_overlay", { mode: next, remember });
+    const view = await invoke<OverlayView>("set_overlay", { mode: next, preference: preference ?? null });
     await waitForOverlaySize(view.size);
     flushSync(() => {
       setMode(next);
       setOpensUp(view.opensUp);
-      setSizing(false);
-      setCollapsing(false);
-      if (remember && next !== "expanded") setCollapsedMode(next);
+      if (preference) setCollapsedMode(preference);
     });
   }
 
   function toggle() {
-    return resize(expanded ? collapsedMode : "expanded", "manual");
+    if (mode === "player") {
+      setTab("music");
+      setSettingsOpen(false);
+    }
+    return resize(expanded ? wantedCollapsedMode : "expanded", "manual");
   }
 
   function startDrag(event: PointerEvent<HTMLButtonElement>) {
     if (!event.isPrimary || event.button !== 0 || changing.current || dragSettling.current) return;
     dragged.current = false;
     dragStart.current = { x: event.clientX, y: event.clientY, screenX: event.screenX, screenY: event.screenY, pointer: event.pointerId };
+    setPointerBusy(true);
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
@@ -175,15 +207,17 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
     window.cancelAnimationFrame(dragFrame.current);
     dragFrame.current = 0;
     dragStart.current = null;
+    if (!dragSettling.current) setPointerBusy(false);
   }
 
   async function endDrag(event: PointerEvent<HTMLButtonElement>) {
     const start = dragStart.current;
     if (!start || start.pointer !== event.pointerId) return;
+    const moved = dragged.current || Math.hypot(event.screenX - start.screenX, event.screenY - start.screenY) >= 4;
+    dragged.current = moved;
+    dragSettling.current = moved;
     cancelDrag();
-    if (!dragged.current && Math.hypot(event.screenX - start.screenX, event.screenY - start.screenY) < 4) return;
-    dragged.current = true;
-    dragSettling.current = true;
+    if (!moved) return;
     try {
       await dragMove.current;
       await invoke("drag_overlay", { grabX: start.x, grabY: start.y, done: true });
@@ -191,6 +225,7 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
       setError(messageFor(error));
     } finally {
       dragSettling.current = false;
+      setPointerBusy(false);
     }
   }
 
@@ -219,7 +254,12 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
   }
 
   const otherMode = collapsedMode === "logo" ? "compact" : "logo";
-  const modeLabel = otherMode === "logo" ? "Ringkas ke logo saja" : "Ringkas ke kapsul";
+  const modeLabel = playingTrack
+    ? (otherMode === "logo" ? "Pakai logo saat musik berhenti" : "Pakai kapsul CPU/RAM saat musik berhenti")
+    : (otherMode === "logo" ? "Ringkas ke logo saja" : "Ringkas ke kapsul");
+  const capsuleLabel = playerTrack ? "Buka kontrol musik" : expanded ? "Ringkas CherryAir" : "Buka CherryAir";
+  const capsuleDescription = playerTrack?.title ?? (mode === "logo" ? undefined : metrics.cpu === null
+    ? "Sedang mengukur CPU dan RAM" : `CPU ${percent(metrics.cpu)}, RAM ${percent(ramPercent(metrics))}`);
 
   return (
     <main className={`shell ${mode}${sizing ? " sizing" : ""}${expanded && opensUp ? " opens-up" : ""}${expanded && tab === "music" ? " listening" : ""}`} onKeyDown={(event) => {
@@ -231,28 +271,32 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
     }}>
       <header className="overlay-header">
         <button ref={toggleButton} className="capsule" aria-expanded={expanded}
-          aria-label={expanded ? "Ringkas CherryAir" : "Buka CherryAir"}
-          aria-description={mode === "logo" ? undefined : metrics.cpu === null ? "Sedang mengukur CPU dan RAM" : `CPU ${percent(metrics.cpu)}, RAM ${percent(ramPercent(metrics))}`}
+          aria-label={capsuleLabel} aria-description={capsuleDescription}
           onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag}
           onPointerCancel={cancelDrag} onLostPointerCapture={cancelDrag}
           onClick={(event) => {
             if (event.detail !== 0 && dragged.current) return;
             void toggle();
           }}>
-          <span className="brand">
-            <img className="brand-icon" src={logo} width={38} height={38} alt="" draggable={false} />
-            {mode !== "logo" && <span>CherryAir</span>}
-          </span>
-          {mode !== "logo" && <>
-            <span className="capsule-metrics">
-              <span className="mini-metric cpu"><Cpu size={13} /><span>CPU</span><strong>{percent(metrics.cpu)}</strong></span>
-              <span className="mini-metric ram"><MemoryStick size={13} /><span>RAM</span><strong>{percent(ramPercent(metrics))}</strong></span>
+          {playerTrack ? <>
+            <MusicCapsule track={playerTrack} lyric={lyrics.currentText} active={visible} />
+            <ChevronDown className="chevron" size={15} />
+          </> : <>
+            <span className="brand">
+              <img className="brand-icon" src={logo} width={38} height={38} alt="" draggable={false} />
+              {mode !== "logo" && <span>CherryAir</span>}
             </span>
-            <span className="chevron">{expanded && !opensUp ? <ChevronUp size={16} /> : <ChevronDown size={16} />}</span>
+            {mode !== "logo" && <>
+              <span className="capsule-metrics">
+                <span className="mini-metric cpu"><Cpu size={13} /><span>CPU</span><strong>{percent(metrics.cpu)}</strong></span>
+                <span className="mini-metric ram"><MemoryStick size={13} /><span>RAM</span><strong>{percent(ramPercent(metrics))}</strong></span>
+              </span>
+              <span className="chevron">{expanded && !opensUp ? <ChevronUp size={16} /> : <ChevronDown size={16} />}</span>
+            </>}
           </>}
         </button>
         {expanded && <button className="icon-button mode-button" aria-label={modeLabel} title={modeLabel}
-          onClick={() => void resize(otherMode, "preference")}>
+          onClick={() => void resize(playingTrack ? "player" : otherMode, "preference", otherMode)}>
           {otherMode === "logo" ? <Circle size={16} /> : <RectangleHorizontal size={17} />}
         </button>}
       </header>
@@ -277,7 +321,7 @@ export function App({ initialMode }: { initialMode: CollapsedMode }) {
           {tab === "performance" && <Performance metrics={metrics} error={metricsError} />}
           {tab === "chat" && <Chat chat={chat} settingsOpen={settingsOpen} setSettingsOpen={setSettingsOpen} saveNote={(answer) => void saveAnswer(answer)} />}
           {tab === "notes" && <Notes notes={notes} />}
-          {tab === "music" && <Music active={visible} />}
+          {tab === "music" && <Music active={visible} playback={playback} lyrics={lyrics} />}
         </div>
       </div>}
     </main>

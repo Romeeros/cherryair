@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowUpRight, Captions, PencilLine, Plus } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type Track } from "./playback";
 import { messageFor } from "./shared";
 
 interface Line {
@@ -23,40 +24,50 @@ function timedLines(text: string): Line[] {
   return lines.some((line) => line.text) ? lines.sort((first, second) => first.time - second.time) : [];
 }
 
-export function MusicLyrics({ title, artist, position, openSpotifyTrack }: {
-  title: string;
-  artist: string;
-  position: number | null;
+export function useMusicLyrics(track: Track | undefined, active: boolean, position: number | null) {
+  const title = track?.title.trim() ?? "";
+  const artist = track?.artist.trim() ?? "";
+  const key = JSON.stringify([title, artist]);
+  const [result, setResult] = useState<{ key: string; text: string; error: string } | null>(null);
+  const loaded = result?.key === key;
+  const text = loaded ? result.text : "";
+  const lines = useMemo(() => timedLines(text), [text]);
+  let index = -1;
+  for (let i = lines.length - 1; position !== null && i >= 0; i--) {
+    if (lines[i].time <= position) { index = i; break; }
+  }
+  const currentTime = lines[index]?.time ?? null;
+
+  useEffect(() => {
+    if (!active || !title) return;
+    let stopped = false;
+    invoke<string | null>("read_lyrics", { title, artist }).then((result) => {
+      if (!stopped) setResult({ key, text: result ?? "", error: "" });
+    }).catch((error) => {
+      if (!stopped) setResult({ key, text: "", error: messageFor(error) });
+    });
+    return () => { stopped = true; };
+  }, [active, key, title, artist]);
+
+  async function saveText(text: string) {
+    await invoke("save_lyrics", { title, artist, text });
+    setResult((previous) => previous?.key === key ? { key, text, error: "" } : previous);
+  }
+
+  return { text, lines, currentTime, currentText: lines[index]?.text ?? "", loaded, loadError: loaded ? result.error : "", saveText };
+}
+
+export function MusicLyrics({ lyrics, openSpotifyTrack }: {
+  lyrics: ReturnType<typeof useMusicLyrics>;
   openSpotifyTrack: () => void;
 }) {
-  const [text, setText] = useState("");
+  const { text, lines, currentTime, loaded, loadError, saveText } = lyrics;
   const [draft, setDraft] = useState("");
-  const [loaded, setLoaded] = useState(false);
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const viewport = useRef<HTMLDivElement>(null);
   const currentLine = useRef<HTMLParagraphElement>(null);
-  const lines = useMemo(() => timedLines(text), [text]);
-  let currentTime: number | null = null;
-  if (position !== null) {
-    for (const line of lines) {
-      if (line.time > position) break;
-      currentTime = line.time;
-    }
-  }
-
-  useEffect(() => {
-    let stopped = false;
-    invoke<string | null>("read_lyrics", { title, artist }).then((result) => {
-      if (!stopped) setText(result ?? "");
-    }).catch((error) => {
-      if (!stopped) setError(messageFor(error));
-    }).finally(() => {
-      if (!stopped) setLoaded(true);
-    });
-    return () => { stopped = true; };
-  }, [title, artist]);
 
   useEffect(() => {
     const panel = viewport.current;
@@ -73,8 +84,8 @@ export function MusicLyrics({ title, artist, position, openSpotifyTrack }: {
     setError("");
     try {
       const content = draft.trim();
-      await invoke("save_lyrics", { title, artist, text: content });
-      setText(content);
+      if (!content) return;
+      await saveText(content);
       setEditing(false);
     } catch (error) {
       setError(messageFor(error));
@@ -91,7 +102,7 @@ export function MusicLyrics({ title, artist, position, openSpotifyTrack }: {
           Buka di Spotify <ArrowUpRight size={14} />
         </button>
       </header>
-      {!editing && !text && <p className="lyrics-empty">Klik ikon mikrofon di pemutar Spotify untuk melihat lirik lagu ini jika tersedia.</p>}
+      {!editing && !text && <p className="lyrics-empty">Tambahkan lirik .lrc milikmu agar barisnya mengikuti lagu di panel dan kapsul.</p>}
       {editing ? (
         <form className="lyrics-editor" onSubmit={save}>
           <textarea autoFocus aria-label="Lirik lagu" aria-describedby="lyric-format" value={draft}
@@ -125,7 +136,7 @@ export function MusicLyrics({ title, artist, position, openSpotifyTrack }: {
       }}>
         {text ? <PencilLine size={14} /> : <Plus size={15} />}{text ? "Edit lirik lokal" : "Tambah lirik lokal"}
       </button>}
-      {error && <p className="feedback error" role="alert">{error}</p>}
+      {(error || loadError) && <p className="feedback error" role="alert">{error || loadError}</p>}
     </section>
   );
 }
